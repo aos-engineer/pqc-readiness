@@ -191,6 +191,9 @@ authorized to test.
   makes its findings new.
 - Files marked `export-ignore` in `.gitattributes` are missing from the baseline, so their
   findings always count as new.
+- A copy of this skill in the repository (a `SKILL.md` named `pqc-readiness` beside
+  `scripts/crypto_inventory.py`) is not scanned, since its detection tables name weak algorithms on
+  purpose. The summary, the gate, and `not_scanned.skill_copies` name each skipped copy.
 - The gate scans the tree twice, so it takes a little over twice as long as one scan.
 - Which release supports which post-quantum algorithm changes often. The skill tells the agent to
   check vendor release notes for the version in the repository, and to write "unverified" when it
