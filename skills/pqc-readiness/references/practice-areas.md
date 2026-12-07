@@ -33,7 +33,8 @@ The whole skill is this area, so the question here is completeness, not count. R
 - What was not opened or not visible (env files, vendored trees, deployed certificates,
   provider-side TLS).
 - Whether the inventory is repeatable: is the scan wired into CI, or was this a one-off?
-  Offering `--fail-on P1` as a gate once P1 is at zero is the cheapest way to keep it true.
+  `pqc-scan --gate` in CI is the cheapest way to keep it true: it fails only on fix-now
+  findings that are new since the base branch, so it fits a repo that still has P1 debt.
 
 An inventory that covers the repo and names its blind spots is "partly". Do not call it done.
 

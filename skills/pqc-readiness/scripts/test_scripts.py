@@ -10,6 +10,8 @@ output, and that the probe parser reads real 'openssl s_client' output.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,7 @@ def check(name, cond, detail=""):
     print(("ok   " if cond else "FAIL ") + name + ("" if cond else "  " + str(detail)))
     if not cond:
         FAILS.append(name)
+    return cond
 
 
 def has(findings, path, algorithm=None, parameter=None, status=None, priority=None, surface=None, context=None):
@@ -357,6 +360,126 @@ def fixture():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# The gate runs in CI on every change, so these drive it the way CI does: the pqc-scan entry
+# point by path, inside a git repo that carries legacy debt on its base branch.
+GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="Self Test", GIT_AUTHOR_EMAIL="selftest@example.invalid",
+               GIT_COMMITTER_NAME="Self Test", GIT_COMMITTER_EMAIL="selftest@example.invalid")
+LEGACY_NGINX = "server {\n    listen 443 ssl;\n    ssl_protocols TLSv1 TLSv1.2;\n}\n"
+LEGACY_CLIENT = "import requests\n\n\ndef fetch(url):\n    return requests.get(url, verify=False)\n"
+CLIENT = "import requests\n\n\ndef fetch(url):\n    return requests.get(url, timeout=5)\n"
+CLIENT_UNVERIFIED = "import requests\n\n\ndef fetch(url):\n    return requests.get(url, timeout=5, verify=False)\n"
+GATE_CANARY = "gate-canary-7f3a91c2e5d4b8a6"
+NEW_ID = re.compile(r"^PQC-[0-9a-f]{8} ")
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True, env=GIT_ENV,
+                          check=True).stdout.strip()
+
+
+def pqc_scan(cwd, *args, env=None):
+    return subprocess.run([str(HERE / "pqc-scan")] + list(args), cwd=str(cwd), capture_output=True, text=True,
+                          env=env or GIT_ENV)
+
+
+def last_line(run):
+    lines = run.stdout.strip().splitlines()
+    return lines[-1] if lines else ""
+
+
+def gate():
+    if not check("pqc-scan is executable", os.access(HERE / "pqc-scan", os.X_OK)):
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="pqc-gate-"))
+    try:
+        repo = tmp / "repo"
+        for rel, text in (("deploy/nginx.conf", LEGACY_NGINX), ("app/legacy_client.py", LEGACY_CLIENT), ("app/client.py", CLIENT)):
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "legacy")
+        base = git(repo, "rev-parse", "HEAD")[:7]
+
+        run = pqc_scan(repo, "--fail-on", "P1")
+        check("gate setup: the base branch carries P1 debt that --fail-on alone blocks", run.returncode == 2, run.returncode)
+
+        git(repo, "switch", "-q", "-c", "feature")
+        (repo / "app" / "client.py").write_text(CLIENT + "\n\ndef health(url):\n    return fetch(url + '/health')\n")
+        git(repo, "commit", "-qam", "clean change")
+        before = git(repo, "status", "--porcelain", "--ignored")
+        scratch = tmp / "scratch"
+        scratch.mkdir()
+        run = pqc_scan(repo, "--gate", env=dict(GIT_ENV, TMPDIR=str(scratch)))
+        check("gate: a clean change passes over legacy debt", run.returncode == 0
+              and last_line(run) == "pqc-scan gate: PASS (0 new P1 findings since main %s)" % base, run.stdout + run.stderr)
+        check("gate: nothing written in the repo", git(repo, "status", "--porcelain", "--ignored") == before)
+        check("gate: the baseline copy is removed", not list(scratch.iterdir()), list(scratch.iterdir()))
+        run = pqc_scan(repo / "app", "--gate")
+        check("gate: a subdirectory root compares against the same subdirectory", run.returncode == 0, run.stdout)
+        (repo / "pqc").mkdir()
+        (repo / "pqc" / "triage.json").write_text(json.dumps({"added": [{
+            "surface": "tls", "function": "protocol", "algorithm": "TLS 1.0", "status": "fix-now", "path": "deploy/lb.conf",
+            "line": 1, "note": "Load balancer configured outside this repo."}]}))
+        run = pqc_scan(repo, "--gate")
+        check("gate: an item added by hand in triage is known debt, not new", run.returncode == 0, run.stdout)
+        shutil.rmtree(repo / "pqc")
+
+        (repo / "app" / "client.py").write_text(CLIENT_UNVERIFIED)
+        git(repo, "commit", "-qam", "skip verification")
+        run = pqc_scan(repo, "--gate")
+        new = [l for l in run.stdout.splitlines() if NEW_ID.match(l)]
+        check("gate: a new fix-now finding in a commit fails and is listed", run.returncode == 2 and len(new) == 1
+              and re.match(r"^PQC-[0-9a-f]{8} app/client\.py:5 .+ fix-now$", new[0])
+              and last_line(run) == "pqc-scan gate: FAIL (1 new P1 finding since main %s)" % base, run.stdout + run.stderr)
+        check("gate: legacy findings are not listed", "nginx.conf" not in run.stdout and "legacy_client" not in run.stdout, run.stdout)
+        fid = new[0].split()[0] if new else "PQC-none"
+
+        run = pqc_scan(repo, "--since", base, "--fail-on", "P1")
+        check("--since REF counts only findings new since REF", run.returncode == 2 and fid in run.stdout, run.stdout[-400:])
+        run = pqc_scan(repo, "--since", "no-such-ref")
+        check("--since with an unknown ref exits 1", run.returncode == 1, run.returncode)
+
+        (repo / "pqc").mkdir()
+        triage = repo / "pqc" / "triage.json"
+        for disp in ("accepted-risk", "false-positive"):
+            triage.write_text(json.dumps({"dispositions": {fid: {"disposition": disp, "reason": "Reviewed for the self-test."}}}))
+            run = pqc_scan(repo, "--gate")
+            check("gate: a finding triaged %s in pqc/triage.json does not fail" % disp, run.returncode == 0, run.stdout)
+        shutil.rmtree(repo / "pqc")
+
+        git(repo, "switch", "-q", "main")
+        (repo / "app" / "client.py").write_text(CLIENT_UNVERIFIED)
+        run = pqc_scan(repo, "--gate")
+        check("gate: a new fix-now finding in an uncommitted edit fails", run.returncode == 2 and "app/client.py" in run.stdout
+              and last_line(run).endswith("since main %s)" % base), run.stdout)
+        git(repo, "checkout", "-q", "--", "app/client.py")
+        (repo / "app" / "settings.py").write_text('SIGNING_KEY = "%s"\n' % GATE_CANARY)
+        run = pqc_scan(repo, "--gate")
+        check("gate: a new hardcoded key in an untracked file fails without printing its value", run.returncode == 2
+              and "app/settings.py" in run.stdout and GATE_CANARY not in run.stdout + run.stderr, run.stdout)
+
+        plain = tmp / "plain"
+        (plain / "deploy").mkdir(parents=True)
+        (plain / "deploy" / "nginx.conf").write_text(LEGACY_NGINX)
+        run = pqc_scan(tmp, "--gate", str(plain))
+        check("gate: outside git the baseline is empty and says so", run.returncode == 2
+              and last_line(run).endswith("against an empty baseline: not a git repository)"), run.stdout)
+        git(plain, "init", "-q", "-b", "main")
+        run = pqc_scan(plain, "--gate")
+        check("gate: with no commits the baseline is empty and says so", run.returncode == 2
+              and last_line(run).endswith("against an empty baseline: no commits yet)"), run.stdout)
+        git(plain, "add", "-A")
+        git(plain, "commit", "-qm", "one")
+        git(plain, "branch", "-m", "trunk")
+        run = pqc_scan(plain, "--gate")
+        check("gate: with no base branch the baseline is empty and says so", run.returncode == 2
+              and "against an empty baseline: no base branch" in last_line(run), run.stdout)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def live(target):
     rep = tls_probe.probe(target)
     print(tls_probe.to_md(rep))
@@ -366,6 +489,7 @@ def live(target):
 def main():
     unit()
     fixture()
+    gate()
     if "--live" in sys.argv:
         live(sys.argv[sys.argv.index("--live") + 1])
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")

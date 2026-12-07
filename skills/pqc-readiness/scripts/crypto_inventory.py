@@ -12,7 +12,18 @@ Usage:
   crypto_inventory.py ROOT --out pqc                 # inventory.json + inventory.csv, summary on stdout
   crypto_inventory.py ROOT --format json             # JSON on stdout, writes nothing
   crypto_inventory.py ROOT --out pqc --baseline OLD.json   # also print resolved / new / remaining
-  crypto_inventory.py ROOT --profile nss --fail-on P1      # exit 2 when a P1 finding exists (CI gate)
+  crypto_inventory.py ROOT --profile nss --fail-on P1      # exit 2 when a P1 finding exists
+  crypto_inventory.py ROOT --since main --fail-on P2       # count only findings new since a ref
+  pqc-scan --gate                                          # CI gate, see below
+
+pqc-scan is this script under a stable command name. --gate means --since auto --fail-on P1:
+the baseline is the tree at the merge base of HEAD with the first of origin/HEAD, origin/main,
+origin/master, main, or master, copied with git archive to a temporary directory outside the
+repository. A finding is new when its stable id is absent from that baseline, so legacy debt
+never fails the gate and a new fix-now finding, committed or not, does. Without a git
+repository, a commit, or a base branch the baseline is empty, and the output says which.
+Findings that triage.json accepts or dismisses do not fail it. Without --out, triage comes
+from ROOT/pqc/triage.json when that file exists, and nothing is written.
 
 OUT/triage.json, when present, is merged in: dispositions by finding id and items found by
 hand. See references/classification.md for its format. Exit 3 means triage.json has errors.
@@ -48,6 +59,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2655,9 +2668,130 @@ def diff(old, new):
     return "\n".join(L), {"resolved": [f["id"] for f in resolved], "new": [f["id"] for f in added]}
 
 
+BASE_REFS = ("origin/HEAD", "origin/main", "origin/master", "main", "master")
+GATE_LEVELS = {"P1": ("P1",), "P2": ("P1", "P2"), "P3": ("P1", "P2", "P3")}
+LEVEL_WORDS = {"P1": "P1", "P2": "P1 or P2", "P3": "P1 to P3"}
+
+
+def new_state(root):
+    return {"files_scanned": 0, "not_opened": [], "too_large": [], "docs_skipped": 0,
+            "vendored_dirs": set(), "own_output_dirs": set(), "cert_bundles_truncated": set(), "rule_errors": Counter(), "by_file": {},
+            "triage_orphans": [], "custody_refs": {}, "key_file_refs": {}, "secrets": [],
+            "owners": parse_codeowners(root)}
+
+
+def find_all(root, subpaths, include_docs, skip_rel, state):
+    """Scan the files under root and return (files, findings). skip_rel is the output directory
+    when it sits inside root, so a run never reads its own output as source."""
+    files = list_files(root, subpaths, state)
+    if skip_rel:
+        files = [f for f in files if not (f == skip_rel or f.startswith(skip_rel + "/"))]
+    found = {}
+    for rel in files:
+        scan_file(root, rel, found, state, include_docs)
+    dedupe(found)
+    findings = list(found.values())
+    # A bare "TLS endpoint here" hit adds nothing once the same file states its versions.
+    stated = {f["path"] for f in findings if f["surface"] == "tls" and f["function"] == PROTO and f["rule"] != "tls-endpoint"}
+    return files, [f for f in findings if not (f["rule"] == "tls-endpoint" and f["path"] in stated)]
+
+
+def git_out(root, *args):
+    try:
+        r = subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else None
+
+
+def resolve_since(root, since):
+    """The commit a --since run compares against, as (ref, sha, why). sha None means an empty
+    baseline, where every finding counts as new, and why names the case. An explicit ref that
+    does not resolve raises ValueError: a typo must not turn into a pass or a fail."""
+    if not shutil.which("git") or git_out(root, "rev-parse", "--is-inside-work-tree") != "true":
+        return "", None, "not a git repository"
+    if git_out(root, "rev-parse", "--verify", "-q", "HEAD") is None:
+        return "", None, "no commits yet"
+    if since != "auto":
+        sha = git_out(root, "rev-parse", "--verify", "-q", since + "^{commit}")
+        if not sha:
+            raise ValueError("--since %s is not a commit in this repository" % since)
+        return since, sha, ""
+    for ref in BASE_REFS:
+        if git_out(root, "rev-parse", "--verify", "-q", ref + "^{commit}"):
+            sha = git_out(root, "merge-base", "HEAD", ref)
+            if sha:
+                return ref, sha, ""
+            # A shallow CI checkout usually stops short of the fork point.
+            return ref, None, "HEAD and %s share no history in this clone (fetch with depth 0)" % ref
+    return "", None, "no base branch (looked for %s)" % ", ".join(BASE_REFS)
+
+
+def baseline_ids(root, sha, subpaths, include_docs, skip_rel):
+    """Stable ids of the findings in the tree at sha. git archive copies that tree into a temporary
+    directory outside the repository, the copy is scanned like the working tree, then removed."""
+    # git archive limits itself to the current directory, so it runs from the top of the work tree
+    # and archives the subtree that root is.
+    top = git_out(root, "rev-parse", "--show-toplevel") or str(root)
+    prefix = (git_out(root, "rev-parse", "--show-prefix") or "").rstrip("/")
+    tree = sha + ":" + prefix if prefix else sha
+    if git_out(root, "cat-file", "-t", tree) not in ("tree", "commit"):
+        return set()  # the scanned directory did not exist at that commit
+    tmp = Path(tempfile.mkdtemp(prefix="pqc-scan-baseline-"))
+    try:
+        with subprocess.Popen(["git", "-C", top, "archive", "--format=tar", tree],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+                # git writes relative paths only. Where this Python has the data filter, it also
+                # refuses links that leave the copy, and errorlevel 0 skips those members.
+                tar.errorlevel = 0
+                tar.extractall(tmp, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+            proc.stdout.read()
+        if proc.returncode != 0:
+            raise OSError("git archive %s failed" % tree)
+        _, findings = find_all(tmp, subpaths, include_docs, skip_rel, new_state(tmp))
+        return {f["id"] for f in findings}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def blocking(findings, fail_on, new_ids=None):
+    """Product findings at or above fail_on that triage has not accepted; with new_ids, only those."""
+    return [f for f in findings if f["priority"] in GATE_LEVELS[fail_on] and f["context"] == "product"
+            and f.get("disposition") != "accepted-risk" and (new_ids is None or f["id"] in new_ids)]
+
+
+def since_label(since):
+    if not since["commit"]:
+        return "against an empty baseline: %s" % since["empty_baseline"]
+    sha7 = since["commit"][:7]
+    return "since %s" % sha7 if since["commit"].startswith(since["ref"]) else "since %s %s" % (since["ref"], sha7)
+
+
+def since_md(since, findings):
+    ids = set(since["new"])
+    new = [f for f in findings if f["id"] in ids]
+    L = ["", "## New %s" % since_label(since), "", "New findings: %d." % len(new)]
+    for f in new[:40]:
+        L.append("- %s %s %s: %s %s at %s:%s" % (f["id"], f["priority"], f["status"], f["algorithm"], f["parameter"], f["path"], f["line"]))
+    return "\n".join(L)
+
+
+def gate_report(block, triage_errors, leak_msg, fail_on, since):
+    # Only ids, paths, algorithm names, and statuses: nothing here can carry a secret value.
+    L = ["%s %s:%s %s %s" % (f["id"], f["path"], f["line"], f["algorithm"], f["status"]) for f in block]
+    L += ["triage error: " + e for e in triage_errors]
+    if leak_msg:
+        L.append(leak_msg)
+    n = len(block)
+    L.append("pqc-scan gate: %s (%d new %s finding%s %s)" % (
+        "FAIL" if n else "PASS", n, LEVEL_WORDS[fail_on], "" if n == 1 else "s", since_label(since)))
+    return "\n".join(L)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Inventory where a repository uses cryptography (pqc-readiness).")
-    ap.add_argument("root")
+    ap.add_argument("root", nargs="?", default=".", help="directory to scan (default: the current one)")
     ap.add_argument("--path", action="append", default=[], help="limit to a subpath (repeatable)")
     ap.add_argument("--out", help="directory for inventory.json and inventory.csv")
     ap.add_argument("--profile", choices=("general", "nss"), default="general",
@@ -2667,7 +2801,14 @@ def main(argv=None):
     ap.add_argument("--triage", help="triage.json with dispositions and hand-found items (default: OUT/triage.json when present)")
     ap.add_argument("--include-docs", action="store_true", help="also scan .md, .rst, .txt")
     ap.add_argument("--fail-on", choices=("P1", "P2", "P3"), help="exit 2 if a product finding at or above this priority exists")
+    ap.add_argument("--since", metavar="REF",
+                    help="compare with the tree at REF ('auto': merge base with the default branch); --fail-on then counts new findings only")
+    ap.add_argument("--gate", action="store_true",
+                    help="CI gate: --since auto --fail-on P1, printing only the new blocking findings and a PASS or FAIL line")
     a = ap.parse_args(argv)
+    if a.gate:
+        a.since = a.since or "auto"
+        a.fail_on = a.fail_on or "P1"
 
     root = Path(a.root).resolve()
     if not root.is_dir():
@@ -2682,33 +2823,23 @@ def main(argv=None):
             print("cannot read baseline: %s" % e, file=sys.stderr)
             return 1
 
-    state = {"files_scanned": 0, "not_opened": [], "too_large": [], "docs_skipped": 0,
-             "vendored_dirs": set(), "own_output_dirs": set(), "cert_bundles_truncated": set(), "rule_errors": Counter(), "by_file": {},
-             "triage_orphans": [], "custody_refs": {}, "key_file_refs": {}, "secrets": [],
-             "owners": parse_codeowners(root)}
-    files = list_files(root, [s.strip("/") for s in a.path], state)
+    state = new_state(root)
+    subpaths = [s.strip("/") for s in a.path]
+    rel_out = None
     if out_dir:
         try:
             rel_out = str(out_dir.relative_to(root))
-            files = [f for f in files if not (f == rel_out or f.startswith(rel_out + "/"))]
         except ValueError:
             pass
-    found = {}
-    for rel in files:
-        scan_file(root, rel, found, state, a.include_docs)
-    dedupe(found)
+    files, findings = find_all(root, subpaths, a.include_docs, rel_out, state)
     components = {}
     scan_components(root, files, components)
-
-    findings = list(found.values())
-    # A bare "TLS endpoint here" hit adds nothing once the same file states its versions.
-    stated = {f["path"] for f in findings if f["surface"] == "tls" and f["function"] == PROTO and f["rule"] != "tls-endpoint"}
-    findings = [f for f in findings if not (f["rule"] == "tls-endpoint" and f["path"] in stated)]
     for f in findings:
         f["advisory_action"] = advisory_action(f)
         f["priority"] = priority(f, a.profile)
         f["lines"] = sorted(f["lines"])[:12]
-    triage_path = Path(a.triage) if a.triage else (out_dir / "triage.json" if out_dir and (out_dir / "triage.json").is_file() else None)
+    default_triage = (out_dir or root / "pqc") / "triage.json"
+    triage_path = Path(a.triage) if a.triage else (default_triage if default_triage.is_file() else None)
     triage_errors = []
     if triage_path:
         try:
@@ -2745,6 +2876,18 @@ def main(argv=None):
         text += "\n\nTriage errors (fix triage.json and re-run):\n" + "\n".join("- " + e for e in triage_errors)
     if state["triage_orphans"]:
         text += "\n\nTriage entries whose finding is gone (resolved, or the code moved): " + ", ".join(sorted(state["triage_orphans"]))
+    since = None
+    if a.since:
+        try:
+            ref, sha, why = resolve_since(root, a.since)
+            base_ids = baseline_ids(root, sha, subpaths, a.include_docs, rel_out) if sha else set()
+        except (ValueError, OSError, tarfile.TarError) as e:
+            print("%s: %s" % (ap.prog, e), file=sys.stderr)
+            return 1
+        since = {"ref": ref, "commit": sha or "", "empty_baseline": why,
+                 "new": [f["id"] for f in findings if f["rule"] != "manual" and f["id"] not in base_ids]}
+        inv["since"] = since
+        text += "\n" + since_md(since, findings)
     if baseline:
         dtext, d = diff(baseline, inv)
         inv["baseline_diff"] = d
@@ -2771,22 +2914,24 @@ def main(argv=None):
                             "pqc_floor_met": "" if fl.get("meets") is None else str(fl.get("meets")).lower(),
                             "pqc_floor": fl.get("floor", ""), "note": fl.get("note") or c.get("pqc_note", "")})
         text += "\n\nWrote %s/inventory.json, inventory.csv, components.csv" % a.out
-    if a.format == "json" and not out_dir:
-        print(json.dumps(inv, indent=2))
-    else:
-        print(text)
+    if not a.gate:
+        print(json.dumps(inv, indent=2) if a.format == "json" and not out_dir else text)
     # After the files are written, so the fresh inventory is checked along with every report,
     # plan, and saved patch that already sits beside it.
     leaks = output_leaks(out_dir, state["secrets"]) if out_dir else []
+    leak_msg = ("SECRET VALUE IN OUTPUT: a key or secret from the repository was copied into " + ", ".join(
+        "%s (from %s)" % (l["file"], l["source"]) for l in leaks) +
+        ". Blank the value in that file (a diff that removes a hardcoded key repeats it on the removed line) and run again."
+        ) if leaks else ""
+    block = blocking(findings, a.fail_on, set(since["new"]) if since else None) if a.fail_on else []
+    if a.gate:
+        print(gate_report(block, triage_errors, leak_msg, a.fail_on, since))
+    elif leak_msg:
+        print("\n" + leak_msg)
     if leaks:
-        print("\nSECRET VALUE IN OUTPUT: a key or secret from the repository was copied into " + ", ".join(
-            "%s (from %s)" % (l["file"], l["source"]) for l in leaks) +
-            ". Blank the value in that file (a diff that removes a hardcoded key repeats it on the removed line) and run again.")
         return 4
-    if a.fail_on:
-        gate = {"P1": ("P1",), "P2": ("P1", "P2"), "P3": ("P1", "P2", "P3")}[a.fail_on]
-        if any(f["priority"] in gate and f["context"] == "product" for f in findings):
-            return 2
+    if block:
+        return 2
     if triage_errors:
         return 3
     return 0

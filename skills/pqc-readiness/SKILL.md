@@ -88,7 +88,8 @@ repo under analysis, with `PYTHONDONTWRITEBYTECODE=1`. Run them; do not read the
 |---|---|
 | `scripts/crypto_inventory.py ROOT --out pqc [--profile nss] [--path SUB]` | The inventory. Writes `inventory.json`, `inventory.csv`, `components.csv` and prints a summary. Merges `pqc/triage.json` when present. Covers TLS, SSH, IPsec and VPN, Wi-Fi, PKI tooling, signing steps, tokens, and crypto APIs in JS/TS, Python, Go, Java/Kotlin, C#, Rust, Ruby, PHP, C/C++; parses committed certificates; lists runtimes, base images, and crypto libraries against PQC capability floors |
 | `... --baseline OLD.json` | Adds resolved, new, and remaining since an earlier inventory. The proof that a fix landed |
-| `... --fail-on P1` | Exits 2 when a product finding at that priority exists. Offer it as a CI gate once P1 is at zero |
+| `... --fail-on P1` | Exits 2 when a product finding at that priority exists. With `--since REF`, counts only findings that are new since REF |
+| `scripts/pqc-scan --gate` | The CI gate: the scanner under a fixed command name, run from the repo root. Exits 2 only for P1 findings that are new since the merge base with the default branch, so legacy debt never blocks it. Prints those findings and a last `PASS` or `FAIL` line, and writes nothing in the repo. Offer it when the user wants CI to stop new weak cryptography |
 | exit 4 | A file under the output directory repeats a key or secret value from the repo. Fix that file before handing anything over |
 | `scripts/tls_probe.py HOST[:PORT] [--format json]` | About a dozen ordinary handshakes against one endpoint: protocol versions accepted, the group negotiated by default, which post-quantum groups are accepted, the leaf certificate. Needs a local OpenSSL 3.5 or later for the post-quantum checks and says "not-testable" otherwise. Only for endpoints the user owns or is authorized to test |
 | `scripts/test_scripts.py` | Self-test against a synthetic repo. Run after changing a script |
