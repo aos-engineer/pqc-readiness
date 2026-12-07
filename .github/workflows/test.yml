@@ -10,12 +10,17 @@ permissions:
 
 jobs:
   self-test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # The oldest Python the scripts support, and the newest release.
-        python: ["3.9", "3.x"]
+        include:
+          # The oldest Python the scripts support. setup-python has no 3.9 build for Ubuntu 26.04.
+          - python: "3.9"
+            os: ubuntu-24.04
+          # The newest release.
+          - python: "3.x"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
