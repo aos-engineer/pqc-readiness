@@ -10,6 +10,8 @@ permissions:
 
 jobs:
   self-test:
+    # One stable check name per Python version, so required status checks survive runner image changes.
+    name: self-test (${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
