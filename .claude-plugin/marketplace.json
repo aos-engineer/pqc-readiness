@@ -1,0 +1,15 @@
+{
+  "name": "pqc-readiness",
+  "owner": {
+    "name": "AOS Engineer",
+    "url": "https://github.com/aos-engineer"
+  },
+  "description": "The pqc-readiness plugin for Claude Code, served from its own repository.",
+  "plugins": [
+    {
+      "name": "pqc-readiness",
+      "source": "./",
+      "description": "Post-quantum readiness for any repository: a cryptography inventory measured against NSA's advisory PP-26-4956, a transition plan, verified fixes, and a CI gate that blocks new quantum-vulnerable cryptography."
+    }
+  ]
+}

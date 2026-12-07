@@ -1,0 +1,22 @@
+{
+  "name": "pqc-readiness",
+  "version": "0.1.0",
+  "description": "Post-quantum readiness for any repository: a cryptography inventory measured against NSA's advisory PP-26-4956, a transition plan, verified fixes, and a CI gate that blocks new quantum-vulnerable cryptography.",
+  "author": {
+    "name": "AOS Engineer",
+    "url": "https://github.com/aos-engineer"
+  },
+  "homepage": "https://github.com/aos-engineer/pqc-readiness",
+  "repository": "https://github.com/aos-engineer/pqc-readiness",
+  "license": "MIT",
+  "keywords": [
+    "post-quantum",
+    "pqc",
+    "cryptography",
+    "cnsa-2.0",
+    "ml-kem",
+    "ml-dsa",
+    "tls",
+    "crypto-inventory"
+  ]
+}
